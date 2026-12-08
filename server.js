@@ -24,6 +24,13 @@ const MAX_ROOMS = 150;
 const RATE_BURST = 60;               // messages allowed in a burst (the ICE exchange at connect time is bursty)
 const RATE_PER_SEC = 20;             // sustained messages per second per connection
 const BROADCAST_DELAY_MS = 250;      // room list and player count updates are batched
+
+// Relay: when two players cannot connect directly, their game packets travel through this server as binary WebSocket frames.
+// Text frames stay JSON signaling. Relayed packets have their own, higher limits (a match sends about 60 per second each way).
+const RELAY_MAX_BYTES = 2048;        // one relayed game packet
+const RELAY_BURST = 240;
+const RELAY_PER_SEC = 150;           // sustained relayed packets per second per connection; extra packets are dropped, the game copes with loss
+const RELAY_MAX_BUFFERED = 64 * 1024; // drop relayed packets while the other player's socket already has this much waiting
 const ROOM_NAME_RE = /^[\p{L}\p{N} _.'-]{1,24}$/u;
 const VERSION_RE = /^[A-Za-z0-9._-]{1,24}$/;
 
@@ -124,9 +131,33 @@ function takeToken(ws) {
     return true;
 }
 
+function takeRelayToken(ws) {
+    const now = Date.now();
+    ws.relayTokens = Math.min(RELAY_BURST, ws.relayTokens + (now - ws.relayLastRefill) / 1000 * RELAY_PER_SEC);
+    ws.relayLastRefill = now;
+    if (ws.relayTokens < 1) return false;
+    ws.relayTokens -= 1;
+    return true;
+}
+
+// A binary frame is a relayed game packet: forwarded as is to the other player of the room, nowhere else.
+function relayBinary(ws, raw) {
+    if (!ws.ready) return ws.terminate();            // before hello nothing is allowed
+    const room = rooms.get(ws.roomId);
+    if (!room || !room.guest) return;                // only between the two players of a room
+    if (raw.length === 0 || raw.length > RELAY_MAX_BYTES) return;
+    if (!takeRelayToken(ws)) return;
+    const peer = ws.isHost ? room.guest : room.host;
+    if (peer && peer.readyState === WebSocket.OPEN && peer.bufferedAmount < RELAY_MAX_BUFFERED) peer.send(raw, { binary: true });
+}
+
 // Only the expected fields are forwarded, and only if they look right. Nothing else the sender adds gets through.
 function cleanRelay(d) {
     switch (d.type) {
+        case 'relay-request':                        // "let's use the server as a relay" and the answers to it
+        case 'relay-accept':
+        case 'relay-decline':
+            return { type: d.type };
         case 'offer':
         case 'answer':
             if (typeof d.sdp !== 'string' || d.sdp.length > 12000) return null;
@@ -195,7 +226,7 @@ function handleHello(ws, d) {
 }
 
 function onMessage(ws, raw, isBinary) {
-    if (isBinary) return ws.terminate();
+    if (isBinary) return relayBinary(ws, raw);
     if (!takeToken(ws)) return reject(ws, 'Too many messages.');
 
     let data;
@@ -250,10 +281,14 @@ function onMessage(ws, raw, isBinary) {
 
         case 'offer':
         case 'answer':
+        case 'relay-request':
+        case 'relay-accept':
+        case 'relay-decline':
         case 'ice-candidate': {
             const room = rooms.get(ws.roomId);
             if (!room) return;
             const msg = cleanRelay(data);
+            if (msg && msg.type === 'relay-request') console.log(`Relay requested in room: ${safe(ws.roomId)}`);
             if (msg) send(ws.isHost ? room.guest : room.host, msg);
             break;
         }
@@ -272,6 +307,8 @@ wss.on('connection', (ws) => {
     ws.version = null;
     ws.tokens = RATE_BURST;
     ws.lastRefill = Date.now();
+    ws.relayTokens = RELAY_BURST;
+    ws.relayLastRefill = Date.now();
     ws.helloTimer = setTimeout(() => reject(ws, 'No hello received. Is this the game?'), HELLO_TIMEOUT_MS);
 
     ws.on('pong', () => { ws.isAlive = true; });
